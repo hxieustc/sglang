@@ -1171,14 +1171,14 @@ class UnifiedCacheLinkerWrapper:
                 gathered, sorted(all_hashes), group=group
             )
             all_hashes.update(key for rank_hashes in gathered for key in rank_hashes)
-        # Offload decisions must agree, but each rank advertises its own inventory.
-        remote_hashes = all_hashes.difference(hashes)
-        if remote_hashes:
+        # A page is resident in the worker's advertised inventory only while
+        # every TP/CP shard holds it; retract as soon as any rank evicts it.
+        # Non-publisher ranks have kv_events disabled, so only the publisher
+        # rank (attn_tp_rank == 0) emits BlockRemoved.
+        if all_hashes:
             self.cache.tree_core.remove_external_cache_storage(
-                sorted(remote_hashes), medium, publish=False
+                sorted(all_hashes), medium
             )
-        if hashes:
-            self.cache.tree_core.remove_external_cache_storage(hashes, medium)
 
     def start_layer_wise_loading(self) -> int:
         self.inflight_load_index = self.cache_linker.start_layer_wise_loading()

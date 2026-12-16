@@ -282,8 +282,11 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             tp_rank = torch.distributed.get_rank(group)
             tp_size = torch.distributed.get_world_size(group)
             rank = torch.distributed.get_rank()
+        self._tp_rank = tp_rank
+        self._tp_size = tp_size
+        nnodes = get_parallel().nnodes
         self._remote_hints_supported = params.attn_cp_size == params.pp_size == 1 and (
-            tp_size == 1 or self.pool_group.rank_replicated
+            tp_size == 1 or self.pool_group.rank_replicated or nnodes == 1
         )
         if not self._remote_hints_supported:
             logger.warning(
@@ -324,12 +327,11 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 "KVCR linker inventory requires kvcr_service_socket_path=null"
             )
         if self.publishes_kv_events and (
-            tp_size != 1
-            or params.attn_cp_size != 1
+            params.attn_cp_size != 1
             or params.pp_size != 1
-            or get_parallel().nnodes != 1
+            or nnodes != 1
         ):
-            raise ValueError("KVCR linker inventory requires single-node TP1/CP1/PP1")
+            raise ValueError("KVCR linker inventory requires single-node CP1/PP1")
         shard = options.pop("shard_replicated", False)
         if type(shard) is not bool:
             raise ValueError("KVCR shard_replicated must be a boolean")
@@ -339,7 +341,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         if route_replicated and (
             not self.pool_group.rank_replicated
             or not self._remote_hints_supported
-            or get_parallel().nnodes != 1
+            or nnodes != 1
         ):
             raise ValueError(
                 "KVCR replicated_source_rank_routing requires replicated pools "
@@ -351,8 +353,21 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             raise ValueError(
                 "KVCR shard_replicated requires replicated_source_rank_routing=true"
             )
-        # Opt-in asserts identical source attention-TP widths and rank-zero base ports.
-        self._source_rank_offset = tp_rank if route_replicated else 0
+        # Rank-sharded single-node TP>1 always routes rank r to source port + r
+        # (homogeneous attention-TP width and consecutive rank-zero base ports).
+        # For rank-replicated pools, same-rank port offsetting remains opt-in.
+        self._source_rank_offset = (
+            tp_rank
+            if (
+                route_replicated
+                or (
+                    tp_size > 1
+                    and not self.pool_group.rank_replicated
+                    and self._remote_hints_supported
+                )
+            )
+            else 0
+        )
         full_gc_threshold = options.pop("gc_full_collection_threshold", 1_000_000)
         if type(full_gc_threshold) is not int or full_gc_threshold < 0:
             raise ValueError(
@@ -439,7 +454,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             raise ValueError("KVCR linker inventory requires process-local storage")
 
     def get_kv_hint_sources(self):
-        if not self.publishes_kv_events:
+        if not self.publishes_kv_events or self._tp_rank != 0:
             return []
         parallel = get_parallel()
         rank = parallel.dp_rank or 0

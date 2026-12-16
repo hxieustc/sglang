@@ -1089,7 +1089,9 @@ class TestKVCRDirectLinker(CustomTestCase):
         )
         self.assertEqual(linker.lookup("a", self.transfer(["a"])), [1])
 
-    def ranked_linker(self, options, *, replicated=True, cp=1, pp=1, nnodes=1):
+    def ranked_linker(
+        self, options, *, replicated=True, cp=1, pp=1, nnodes=1, tp_rank=2, tp_size=4
+    ):
         from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
             KVCRDirectLinker,
         )
@@ -1099,18 +1101,20 @@ class TestKVCRDirectLinker(CustomTestCase):
         params.attn_cp_size, params.pp_size = cp, pp
         self.group.rank_replicated = replicated
         runtime = Runtime()
+        runtime.process_local = True
+        runtime.control_endpoint = f"tcp://192.0.2.7:{19500 + tp_rank}"
         with (
             get_context().override_server_args(
                 tp_size=8,
                 nnodes=nnodes,
             ),
             patch.object(torch.distributed, "is_initialized", return_value=True),
-            patch.object(torch.distributed, "get_world_size", return_value=4),
+            patch.object(torch.distributed, "get_world_size", return_value=tp_size),
             patch.object(
                 torch.distributed,
                 "get_rank",
                 side_effect=lambda group=None: (
-                    2 if group is params.attn_tp_cache_group else 6
+                    tp_rank if group is params.attn_tp_cache_group else 4 + tp_rank
                 ),
             ),
         ):
@@ -1174,6 +1178,53 @@ class TestKVCRDirectLinker(CustomTestCase):
         ):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.ranked_linker(options)
+
+    def test_sharded_tp_routes_same_rank_and_publishes_on_rank_zero_only(self):
+        endpoint = "tcp://source:25000"
+        with get_parallel().override(dp_rank=None):
+            for tp_rank in (0, 2):
+                with self.subTest(tp_rank=tp_rank):
+                    linker, client = self.ranked_linker(
+                        {"publish_inventory": True, "kvcr_service_socket_path": None},
+                        replicated=False,
+                        tp_rank=tp_rank,
+                    )
+                    self.assertTrue(linker._remote_hints_supported)
+                    sources = linker.get_kv_hint_sources()
+                    if tp_rank == 0:
+                        self.assertEqual(len(sources), 1)
+                        self.assertEqual(
+                            sources[0]["source_control_endpoint"],
+                            "tcp://192.0.2.7:19500",
+                        )
+                    else:
+                        self.assertEqual(sources, [])
+                    hint = hint_envelope(
+                        [hint_action({"source_control_endpoint": endpoint})]
+                    )
+                    linker.set_request_context(CacheRequestHandle("a", 0), hint)
+                    sent = next(iter(client.hints.values()))
+                    self.assertEqual(
+                        sent["actions"][0]["payload"]["source_control_endpoint"],
+                        f"tcp://source:{25000 + tp_rank}",
+                    )
+                    linker.close()
+        # Multi-node sharded TP>1 still disables remote hints and rejects inventory.
+        linker, client = self.ranked_linker({}, replicated=False, nnodes=2)
+        self.assertFalse(linker._remote_hints_supported)
+        linker.set_request_context(
+            CacheRequestHandle("a", 0),
+            hint_envelope([hint_action({"source_control_endpoint": endpoint})]),
+        )
+        self.assertEqual(client.hints, {})
+        linker.close()
+        for topology in ({"nnodes": 2}, {"cp": 2}, {"pp": 2}):
+            with self.subTest(topology=topology), self.assertRaises(ValueError):
+                self.ranked_linker(
+                    {"publish_inventory": True, "kvcr_service_socket_path": None},
+                    replicated=False,
+                    **topology,
+                )
 
     def test_sharded_plan_mismatch_fails_on_every_rank(self):
         from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (

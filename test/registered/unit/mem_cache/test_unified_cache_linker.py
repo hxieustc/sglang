@@ -1907,16 +1907,20 @@ def test_local_inventory_tracks_storage_removal_after_tree_eviction(
         )
         wrapper.poll_events()
         assert not node.external_cache_stored
-        assert core.kv_events.take() == []
-        assert set(core._external_cache_event_hashes) == (
-            set(hashes) if stored else set()
-        )
+        removed = core.kv_events.take()
+        if stored:
+            assert isinstance(removed[0], BlockRemoved)
+            assert removed[0].block_hashes == stored[0].block_hashes[:1]
+            assert set(core._external_cache_event_hashes) == set(hashes[1:])
+        else:
+            assert removed == []
+            assert set(core._external_cache_event_hashes) == set()
 
     removals.append(hashes[0])
     wrapper.poll_events()
     assert not node.external_cache_stored
     removed = core.kv_events.take()
-    if stored:
+    if stored and not remote_removal:
         assert isinstance(removed[0], BlockRemoved)
         assert removed[0].block_hashes == stored[0].block_hashes[:1]
     else:
