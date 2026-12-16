@@ -97,13 +97,15 @@ class _Confirm:
 class _Operation:
     owner: _Batch | _Offload | _Confirm
     keys: set[bytes]
-    layer: int | None = None
+    layers: tuple[int, ...] = ()
     result: object = None
+    remote_probe: bool = False
 
 
 # Claim placeholder for a page confirmed on a peer but not copied: the load
 # delivers it from the peer straight into device slots.
 _REMOTE = object()
+_WAKE = object()
 
 # Owner wait while every batch has landed and only awaits its forward's last
 # gather; the forward posts _finish_gather, which wakes the owner earlier.
@@ -111,7 +113,10 @@ _FORWARD_WAIT_SECONDS = 0.02
 # Deliveries in flight per owner, and how long the owner blocks on its queue
 # between completion polls while they are in flight.
 _DELIVERY_WINDOW = 64
+_DEFAULT_LOAD_LAYER_GROUP = 4
 _ACTIVE_WAIT_SECONDS = 0.001
+_IDLE_WAIT_MIN_SECONDS = 0.001
+_IDLE_WAIT_MAX_SECONDS = 0.1
 
 
 class _SplitLayerGather:
@@ -354,8 +359,20 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 "KVCR gc_full_collection_threshold must be a non-negative integer"
             )
         self._full_gc_threshold = full_gc_threshold
+        load_layer_group = options.pop("load_layer_group", _DEFAULT_LOAD_LAYER_GROUP)
+        if type(load_layer_group) is not int or load_layer_group < 1:
+            raise ValueError("KVCR load_layer_group must be a positive integer")
+        self._load_layer_group = load_layer_group
+        # TODO(upstream): remove remote_trailing_probe kill-switch once B200
+        # hybrid/DSv4 A/B benchmarking confirms 1-hop trailing probe wins.
+        remote_trailing_probe = options.pop("remote_trailing_probe", True)
+        if type(remote_trailing_probe) is not bool:
+            raise ValueError("KVCR remote_trailing_probe must be a boolean")
+        self._remote_trailing_probe = remote_trailing_probe
+        self._completed_event = threading.Event()
+        self._wake_pending = False
         self._make_runtime = lambda: (runtime_factory or KVCRRuntime)(
-            self.layout, options, rank=rank
+            self.layout, options, rank=rank, on_completed=self._on_kvcr_completed
         )
         # Rank-replicated pools hold the same bytes on every TP rank: with
         # --enable-linker-mla-dedup each rank reads only the pages it owns and
@@ -410,6 +427,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         self._fatal = None
         self._closed = False
         self._runtime = None
+        self._idle_wait = _IDLE_WAIT_MIN_SECONDS
         self._started = Future()
         self._thread = threading.Thread(
             target=self._run, name=f"kvcr-owner-{rank}", daemon=True
@@ -438,6 +456,12 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 "owner_incarnation_scoped": True,
             }
         ]
+
+    def _on_kvcr_completed(self):
+        self._completed_event.set()
+        if not self._wake_pending and not self._closed:
+            self._wake_pending = True
+            self._commands.put((_WAKE, (), None))
 
     def _call(self, function, *args):
         future = Future()
@@ -470,8 +494,12 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             # awaits its forward (gather/drain) would otherwise contend with it.
             active = self._fatal is None and (
                 self._offloads
+                or bool(self._operations)
+                or bool(self._early_fetches)
                 or any(not b.exhausted or b.active for b in self._batches)
             )
+            if active:
+                self._idle_wait = _IDLE_WAIT_MIN_SECONDS
             try:
                 # A short blocking wait releases the GIL to the forward thread;
                 # polling in a loop holds it and the CUDA driver lock instead.
@@ -479,20 +507,27 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                     timeout=_ACTIVE_WAIT_SECONDS if active else self._idle_timeout()
                 )
             except Empty:
-                pass
+                if not active and not self._batches:
+                    self._idle_wait = min(
+                        self._idle_wait * 2, _IDLE_WAIT_MAX_SECONDS
+                    )
             else:
-                try:
-                    if self._fatal is not None and function != self._close:
-                        raise self._fatal
-                    future.set_result(function(*args))
-                except BaseException as error:
-                    if function in (self._close, self._reset):
-                        if hasattr(error, "kvcr_runtime"):
-                            self._runtime = error.kvcr_runtime
-                        self._fatal = error
-                        for batch in self._batches:
-                            self._fail_batch(batch, error, fatal=True)
-                    future.set_exception(error)
+                self._idle_wait = _IDLE_WAIT_MIN_SECONDS
+                if function is _WAKE:
+                    self._wake_pending = False
+                else:
+                    try:
+                        if self._fatal is not None and function != self._close:
+                            raise self._fatal
+                        future.set_result(function(*args))
+                    except BaseException as error:
+                        if function in (self._close, self._reset):
+                            if hasattr(error, "kvcr_runtime"):
+                                self._runtime = error.kvcr_runtime
+                            self._fatal = error
+                            for batch in self._batches:
+                                self._fail_batch(batch, error, fatal=True)
+                        future.set_exception(error)
             if self._fatal is None and not self._closed:
                 try:
                     self._progress()
@@ -509,7 +544,8 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 _, _, future = self._commands.get_nowait()
             except Empty:
                 break
-            future.set_exception(RuntimeError("KVCR linker is closed"))
+            if future is not None:
+                future.set_exception(RuntimeError("KVCR linker is closed"))
 
     def set_request_context(self, handle, kv_hints):
         hints = (
@@ -606,16 +642,21 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             self._start_early_fetch(scope, max(valid), trailing)
         return sorted(valid)
 
-    def _start_early_fetch(self, scope, pages, trailing):
-        """Fetch the peer-resident trailing window of the longest candidate.
+    def _use_remote_trailing_probe(self):
+        return self._remote_trailing_probe and callable(
+            getattr(self._runtime.client, "probe_remote", None)
+        )
 
-        Confirmation fetches it anyway, which also checks that the state is
-        complete; starting at lookup overlaps the fetch with the cross-rank
-        reduction of the candidates. Confirmation reuses these claims, and
-        releases them as stale if the ranks agree on a shorter prefix.
+    def _start_early_fetch(self, scope, pages, trailing):
+        """Confirm the peer-resident trailing window of the longest candidate.
+
+        Uses metadata-only ``probe_remote`` when enabled and supported (1-hop
+        peer->VRAM delivery), falling back to ``fetch`` otherwise; starting at
+        lookup overlaps confirmation with cross-rank candidate reduction.
         """
         claims = self._lookup_claims.setdefault(scope, {})
         early = _Confirm(claims)
+        use_probe = self._use_remote_trailing_probe()
         for transfer, encoded, result in trailing:
             start = max(0, pages - max(1, len(transfer.keys)))
             pending = [
@@ -636,10 +677,18 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 for component in self.layout._labels[transfer.name]
                 for label in component
             ]
-            handle = self._runtime.client.fetch(
-                pending, request_id=scope, expected_layout=labels
-            )
-            self._operations[handle] = _Operation(early, set(pending))
+            if use_probe:
+                handle = self._runtime.client.probe_remote(
+                    pending, request_id=scope, expected_layout=labels
+                )
+                self._operations[handle] = _Operation(
+                    early, set(pending), remote_probe=True
+                )
+            else:
+                handle = self._runtime.client.fetch(
+                    pending, request_id=scope, expected_layout=labels
+                )
+                self._operations[handle] = _Operation(early, set(pending))
             early.active += 1
         if early.active:
             self._early_fetches[scope] = early
@@ -647,8 +696,10 @@ class KVCRDirectLinker(UnifiedCacheLinker):
     def _await_early_fetch(self, scope):
         early = self._early_fetches.pop(scope, None)
         while early is not None and early.active:
+            self._completed_event.clear()
             self._progress()
-            time.sleep(0)
+            if early.active:
+                self._completed_event.wait(timeout=_ACTIVE_WAIT_SECONDS)
 
     def _release_claims(self, claims):
         claims = [claim for claim in claims if claim is not _REMOTE]
@@ -707,27 +758,71 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             return False
         owner = _Confirm(claims)
         policies = {t.name: t.hit_policy for t in prepared}
+        use_probe = self._use_remote_trailing_probe()
         for name, window in windows.items():
             pending = [key for key in window if key not in claims]
-            if pending and policies[name] == PoolHitPolicy.ALL_PAGES:
-                # Fetching would copy peer pages into local DRAM before the load;
-                # leave them on the peer. Trailing pools still fetch, which also
-                # checks that the stored state is complete.
-                pending = self._confirm_remote(pending, scope, claims)
             if not pending:
+                continue
+            if policies[name] == PoolHitPolicy.ALL_PAGES:
+                # Fetching would copy peer pages into local DRAM before the load;
+                # leave them on the peer.
+                pending = self._confirm_remote(pending, scope, claims)
+                if not pending:
+                    continue
+                labels = [
+                    label
+                    for component in self.layout._labels[name]
+                    for label in component
+                ]
+                handle = self._runtime.client.fetch(
+                    pending, request_id=scope, expected_layout=labels
+                )
+                self._operations[handle] = _Operation(owner, set(pending))
+                owner.active += 1
                 continue
             labels = [
                 label for component in self.layout._labels[name] for label in component
             ]
+            if use_probe:
+                remote_keys, local_keys = self._split_remote_keys(pending, scope)
+                if remote_keys:
+                    handle = self._runtime.client.probe_remote(
+                        remote_keys, request_id=scope, expected_layout=labels
+                    )
+                    self._operations[handle] = _Operation(
+                        owner, set(remote_keys), remote_probe=True
+                    )
+                    owner.active += 1
+                pending = local_keys
+            if not pending:
+                continue
             handle = self._runtime.client.fetch(
                 pending, request_id=scope, expected_layout=labels
             )
             self._operations[handle] = _Operation(owner, set(pending))
             owner.active += 1
         while owner.active:
+            self._completed_event.clear()
             self._progress()
-            time.sleep(0)
+            if owner.active:
+                self._completed_event.wait(timeout=_ACTIVE_WAIT_SECONDS)
         return all(claims.get(key) is not None for key in required)
+
+    def _split_remote_keys(self, keys, scope):
+        """Partition ``keys`` into peer-resident (REMOTE_G2) and local/other keys."""
+        remote = []
+        local = []
+        statuses = self._runtime.client.query(keys, request_id=scope)
+        for key, (status, tier) in zip(keys, statuses):
+            if (
+                status.value == "FETCHABLE"
+                and tier is not None
+                and tier.value == "REMOTE_G2"
+            ):
+                remote.append(key)
+            else:
+                local.append(key)
+        return remote, local
 
     def _confirm_remote(self, keys, scope, claims):
         """Claim peer-resident keys without copying; return the rest."""
@@ -940,12 +1035,16 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 return
 
     def _layer_work(self, loads):
-        for layer in range(self.pool_group.num_layers):
+        num_layers = self.pool_group.num_layers
+        group_size = self._load_layer_group
+        for start in range(0, num_layers, group_size):
+            layers = tuple(range(start, min(start + group_size, num_layers)))
+            layer_arg = layers[0] if len(layers) == 1 else layers
             for load in loads:
-                for blocks in self.layout.mappings(load.transfers, layer):
-                    yield layer, load.scope, blocks
-            # The sentinel accounts for work not yet submitted in this layer.
-            yield layer, None, None
+                for blocks in self.layout.mappings(load.transfers, layer_arg):
+                    yield layers, load.scope, blocks
+            # The sentinel accounts for work not yet submitted in these layers.
+            yield layers, None, None
 
     def offload(self, transfers, session_id=None):
         # Row conversion copies indices to CPU and waits for queued GPU work.
@@ -1046,13 +1145,25 @@ class KVCRDirectLinker(UnifiedCacheLinker):
 
     def _idle_timeout(self):
         if not self._batches:
-            return 0.001
+            if getattr(self, "_operations", None) or getattr(
+                self, "_early_fetches", None
+            ):
+                return _IDLE_WAIT_MIN_SECONDS
+            return getattr(self, "_idle_wait", _IDLE_WAIT_MIN_SECONDS)
         if all(
-            batch.gather_pending and batch.gather_done is None and batch.error is None
+            batch.gather_pending
+            and batch.error is None
+            and (
+                batch.gather_done is None
+                or (
+                    getattr(batch, "completion", None) is not None
+                    and batch.completion.done()
+                )
+            )
             for batch in self._batches
         ):
             # Polling here only takes the GIL and the CUDA driver lock from the
-            # forward thread while it launches the layers being waited on.
+            # forward thread while it launches or executes the gathered layers.
             return _FORWARD_WAIT_SECONDS
         return 0.0005
 
@@ -1089,12 +1200,16 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             owner = operation.owner
             owner.active -= 1
             if isinstance(owner, _Batch):
-                owner.remaining[operation.layer] -= 1
-                self._complete_layer(owner, operation.layer)
+                for layer in operation.layers:
+                    owner.remaining[layer] -= 1
+                    self._complete_layer(owner, layer)
             elif isinstance(owner, _Confirm):
                 owner.claims.update(dict.fromkeys(operation.keys))
                 owner.claims.update(
-                    (key, entry.release_handle)
+                    (
+                        key,
+                        _REMOTE if operation.remote_probe else entry.release_handle,
+                    )
                     for key, entry in operation.result.items()
                     if entry.success
                 )
@@ -1107,27 +1222,44 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 continue
             while not batch.exhausted and deliveries < _DELIVERY_WINDOW:
                 try:
-                    layer, scope, blocks = next(batch.work)
+                    layers, scope, blocks = next(batch.work)
                 except StopIteration:
                     batch.exhausted = True
                     break
                 if blocks is None:
-                    batch.remaining[layer] -= 1
-                    self._complete_layer(batch, layer)
+                    for layer in layers:
+                        batch.remaining[layer] -= 1
+                        self._complete_layer(batch, layer)
                     continue
                 started = time.perf_counter()
                 handle = self._runtime.client.deliver(blocks, request_id=scope)
                 logger.debug(
-                    "KVCR submission batch=%d layer=%d keys=%d cpu_ms=%.3f",
+                    "KVCR submission batch=%d layers=%s keys=%d cpu_ms=%.3f",
                     batch.index,
-                    layer,
+                    layers,
                     len(blocks),
                     (time.perf_counter() - started) * 1000,
                 )
-                self._operations[handle] = _Operation(batch, set(blocks), layer)
+                self._operations[handle] = _Operation(batch, set(blocks), layers)
                 batch.active += 1
-                batch.remaining[layer] += 1
+                for layer in layers:
+                    batch.remaining[layer] += 1
                 deliveries += 1
+        # Unblock finish_layer_wise_loading() as soon as native KVCR transfers
+        # for a batch have drained (before waiting for GPU-side gather_done),
+        # preserving CPU/GPU overlap while keeping _completed_loads/load.done
+        # gated on gather_done below.
+        for batch in self._batches:
+            if (
+                batch.exhausted
+                and not batch.active
+                and not batch.completion.done()
+            ):
+                for load in batch.loads:
+                    if load.claims:
+                        self._release_claims(load.claims)
+                        load.claims = []
+                batch.completion.set_result(batch.error is None)
         # Completion queues preserve admission order even if transport does not.
         while (
             self._batches
@@ -1150,12 +1282,15 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                 batch.error is None,
             )
             for load in batch.loads:
-                self._release_claims(load.claims)
+                if load.claims:
+                    self._release_claims(load.claims)
+                    load.claims = []
                 load.done, load.error = True, batch.error
                 del self._loads[load.rid]
             self._completed_loads.put([load.rid for load in batch.loads])
             self._cleanup_scopes()
-            batch.completion.set_result(batch.error is None)
+            if not batch.completion.done():
+                batch.completion.set_result(batch.error is None)
         if self._offloads:
             task = self._offloads[0]
             if not _is_ready(task) or any(not load.done for load in task.dependencies):

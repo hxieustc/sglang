@@ -49,7 +49,7 @@ class _TelemetryStats:
 class KVCRRuntime:
     """KVCR resources constructed, polled, and closed by the linker owner thread."""
 
-    def __init__(self, layout, options: dict, *, rank: int):
+    def __init__(self, layout, options: dict, *, rank: int, on_completed=None):
         defaults = {
             "dram_size_gb": 1,
             "kvcr_service_socket_path": "/run/kvcr/memory.sock",
@@ -177,13 +177,16 @@ class KVCRRuntime:
                 config["control_host"], config["control_port"], config["advertise_host"]
             )
             self.control_endpoint = control.endpoint
-            bindings = KVCRBindings(
-                framework_control=control,
-                key_adapter=self,
-                inventory_sink=inventory,
-                on_resilience_event=self.events.append,
-                stats_factory=_TelemetryStats if self._telemetry_enabled else None,
-            )
+            binding_kwargs = {
+                "framework_control": control,
+                "key_adapter": self,
+                "inventory_sink": inventory,
+                "on_resilience_event": self.events.append,
+                "stats_factory": _TelemetryStats if self._telemetry_enabled else None,
+            }
+            if on_completed is not None and "on_completed" in KVCRBindings.__struct_fields__:
+                binding_kwargs["on_completed"] = on_completed
+            bindings = KVCRBindings(**binding_kwargs)
             if guard_socket is not None:
                 guard = KVCRGuardConfig(
                     kvcr_service_socket_path=guard_socket,

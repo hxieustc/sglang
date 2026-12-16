@@ -217,6 +217,7 @@ class TestKVCRDirectLinker(CustomTestCase):
             SimpleNamespace(enable_linker_mla_dedup=False),
             self.params,
             components=set(),
+            extra_config={"load_layer_group": 1},
             runtime_factory=lambda *args, **kwargs: self.runtime,
         )
         self.addCleanup(self.linker.close)
@@ -749,6 +750,7 @@ class TestKVCRDirectLinker(CustomTestCase):
                 None,
                 self.params,
                 components=set(),
+                extra_config={"load_layer_group": 1},
                 runtime_factory=lambda *a, **kw: self.runtime,
             )
         self.addCleanup(self.linker.close)

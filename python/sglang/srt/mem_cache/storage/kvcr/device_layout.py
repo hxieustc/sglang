@@ -187,7 +187,9 @@ class KVCRLayout:
         return tuple(prepared)
 
     def mappings(
-        self, prepared: Sequence[PreparedTransfer], layer: int | None = None
+        self,
+        prepared: Sequence[PreparedTransfer],
+        layer: int | Sequence[int] | None = None,
     ) -> list[dict[bytes, list[MemoryRef]]]:
         """Batch pools together while preserving repeated keys' destinations."""
         from kvcr.types import MemoryRef
@@ -203,11 +205,28 @@ class KVCRLayout:
             components = self._labels[transfer.name]
             if layer is None:
                 labels = [label for component in components for label in component]
-            else:
+            elif isinstance(layer, int):
                 mapped = entry.layer_mapping.get(layer)
                 if mapped is None:
                     continue
                 indices = (mapped,) if isinstance(mapped, int) else mapped
+                labels = [
+                    component[index] for component in components for index in indices
+                ]
+            else:
+                index_list = []
+                for lyr in layer:
+                    mapped = entry.layer_mapping.get(lyr)
+                    if mapped is None:
+                        continue
+                    if isinstance(mapped, int):
+                        index_list.append(mapped)
+                    else:
+                        index_list.extend(mapped)
+                if not index_list:
+                    continue
+                # Preserve order while deduplicating shared-layer physical indices.
+                indices = tuple(dict.fromkeys(index_list))
                 labels = [
                     component[index] for component in components for index in indices
                 ]
