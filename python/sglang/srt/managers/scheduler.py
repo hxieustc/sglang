@@ -3245,7 +3245,7 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
-            requeue_request=self._add_request_to_queue,
+            requeue_request=self._requeue_failed_load_request,
         )
 
     def init_internal_state(self) -> None:
@@ -5439,6 +5439,10 @@ class Scheduler(
             )
             lists.update(component_lists)
         return lists
+
+    def _requeue_failed_load_request(self, req: Req) -> None:
+        req.ignore_results_through_iter = self.forward_ct
+        self._add_request_to_queue(req, is_retracted=True)
 
     def still_in_batch(self, req: Req) -> bool:
         """Whether `req` is still in the batch: in running, prefill_launched or

@@ -702,6 +702,8 @@ class Req(ReqDllmMixin):
         # recompute the request once with the external linker skipped.
         self.external_load_failed: bool = False
         self.skip_external_linker: bool = False
+        # Steps launched up to this iteration carry stale rows of a requeued request.
+        self.ignore_results_through_iter: int = 0
         self.disagg_kv_sender: Optional[BaseKVSender] = None
 
         self.routed_dp_rank: Optional[int] = routed_dp_rank

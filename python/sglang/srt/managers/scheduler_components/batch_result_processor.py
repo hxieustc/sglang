@@ -360,7 +360,11 @@ class SchedulerBatchResultProcessor:
         still in the batch. A row whose request left after launch (finished,
         retracted, or aborted) commits and streams nothing, and only advances the
         offsets that index the result by batch row."""
-        return [self.still_in_batch(req) for req in batch.reqs]
+        return [
+            self.still_in_batch(req)
+            and (batch.forward_iter or 0) > req.ignore_results_through_iter
+            for req in batch.reqs
+        ]
 
     def _retry_failed_load(self, *, batch: ScheduleBatch, req: Req) -> bool:
         """Whether a prefill whose external KV load failed is recomputed once, not
@@ -383,7 +387,7 @@ class SchedulerBatchResultProcessor:
         req.external_load_failed = False
         req.skip_radix_cache_insert = False
         req.skip_external_linker = True
-        self.requeue_request(req, is_retracted=True)
+        self.requeue_request(req)
 
     @staticmethod
     def _reqs_still_in_batch(
