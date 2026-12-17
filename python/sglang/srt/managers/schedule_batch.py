@@ -1805,6 +1805,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 i
                 for i in range(len(self.reqs))
                 if not self.reqs[i].finished()
+                and not self.reqs[i].is_retracted
                 and not beam_launch_complete(self.reqs[i])
                 and self.reqs[i] not in reqs_to_exclude
             ]

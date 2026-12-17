@@ -446,6 +446,8 @@ class UnifiedCacheLinkerWrapper:
         previous = self.hit_markers.pop(req.rid, None)
         if previous is not None and self.cache_linker.requires_lookup_confirmation:
             self.cache_linker.confirm_lookup(req.rid, [], 0)
+        if req.skip_external_linker:
+            return result
         cache = self.cache
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
         page = cache.page_size

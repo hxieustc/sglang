@@ -186,6 +186,8 @@ class SchedulerBatchResultProcessor:
     # Whether a request is still in the batch (running, prefill_launched or
     # chunked), so a step's frozen row for it may commit.
     still_in_batch: Callable
+    # The scheduler's _add_request_to_queue, which takes a retracted request back.
+    requeue_request: Callable
     # The scheduler's prefill_launched_reqs, which a HiSparse prefill leaves for
     # staging.
     prefill_launched_reqs: ReqList
@@ -360,6 +362,29 @@ class SchedulerBatchResultProcessor:
         offsets that index the result by batch row."""
         return [self.still_in_batch(req) for req in batch.reqs]
 
+    def _retry_failed_load(self, *, batch: ScheduleBatch, req: Req) -> bool:
+        """Whether a prefill whose external KV load failed is recomputed once, not
+        aborted. Aggregated serving only: a PD prefill owns a bootstrap sender."""
+        return (
+            self.disaggregation_mode == DisaggregationMode.NULL
+            and req.external_load_failed
+            and not req.skip_external_linker
+            and not batch.return_logprob
+            and req.beam_group is None
+            and req.grammar is None
+        )
+
+    def _requeue_failed_load(self, req: Req) -> None:
+        """Free the KV the failed load wrote, then queue the request again with the
+        external linker skipped, so its prefix is recomputed."""
+        self.request_retirer.retract(req, offload_kv=False)
+        req.reset_for_retract()
+        req.discard_output_reason = None
+        req.external_load_failed = False
+        req.skip_radix_cache_insert = False
+        req.skip_external_linker = True
+        self.requeue_request(req, is_retracted=True)
+
     @staticmethod
     def _reqs_still_in_batch(
         batch: ScheduleBatch, still_in_batch_rows: List[bool]
@@ -503,6 +528,12 @@ class SchedulerBatchResultProcessor:
                     req.time_stats.set_prefill_finished_time()
                     if (x := self.kv_weight_version_tracker) is not None:
                         x.fill_req_prefill_weight_versions(req)
+
+                    if discard_finish_reason is not None and self._retry_failed_load(
+                        batch=batch, req=req
+                    ):
+                        kv_ops.append(partial(self._requeue_failed_load, req))
+                        continue
 
                     if discard_finish_reason is not None:
                         req.request_finish(discard_finish_reason)

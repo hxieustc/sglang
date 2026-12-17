@@ -4959,6 +4959,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
             for req in failed:
                 req.skip_radix_cache_insert = True
+                req.external_load_failed = True
                 req.request_discard(
                     FINISH_ABORT(
                         "External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE

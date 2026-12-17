@@ -3245,6 +3245,7 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
+            requeue_request=self._add_request_to_queue,
         )
 
     def init_internal_state(self) -> None:
