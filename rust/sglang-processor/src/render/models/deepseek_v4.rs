@@ -7,17 +7,18 @@ use std::sync::Arc;
 
 use deepseek_recipe::openai::ChatCompletionRequest;
 use deepseek_recipe::request::{ConversationRequest, ConversionOptions, ProtocolRequest};
+use deepseek_recipe_core::multimodal::ImageSource;
 use deepseek_recipe_core::special_tokens::SpecialTokensMap;
 use deepseek_recipe_encoding::PromptEncoding;
 use deepseek_recipe_encoding::v4::dsv4::DeepseekV4Encoding;
 use deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding;
 use dynamo_renderer::{RenderedPrompt, RenderedSegment};
 use serde_json::{Map, Value, json};
-use tokenizers::{AddedVocabulary, Tokenizer};
+use tokenizers::pipeline::{EncodeOptions, Token, Tokenizer};
 
 use super::pydantic_dump::{continues_final_message, function_dump, pydantic_bool};
 use crate::py::python_json_compact;
-use crate::render::reasoning::{requested_effort, requested_thinking};
+use crate::render::reasoning::{EFFORT_TIERS, requested_effort, requested_thinking};
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
 const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
@@ -50,10 +51,25 @@ pub struct DeepSeekTokenizer {
 impl DeepSeekTokenizer {
     /// From the checkpoint's `tokenizer.json` text.
     pub fn from_json(tokenizer_json: &str) -> Result<Self, String> {
-        let full = Tokenizer::from_bytes(tokenizer_json.as_bytes())
+        let mut config: Value = serde_json::from_str(tokenizer_json)
             .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
-        let mut plain = full.clone();
-        plain.with_added_vocabulary(AddedVocabulary::new());
+        tokenizers::canonicalize_value(&mut config)
+            .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+        let canonical = serde_json::to_string(&config)
+            .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+        let full = tokenizers::from_json(&canonical)
+            .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+        let plain = if full.get_added_vocabulary().is_empty() {
+            full.clone()
+        } else {
+            if let Some(object) = config.as_object_mut() {
+                object.insert("added_tokens".into(), Value::Array(Vec::new()));
+            }
+            let stripped = serde_json::to_string(&config)
+                .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+            tokenizers::from_json(&stripped)
+                .map_err(|error| format!("invalid tokenizer.json: {error}"))?
+        };
         Ok(Self {
             full: Arc::new(full),
             plain,
@@ -70,17 +86,22 @@ impl DeepSeekTokenizer {
         let segments = prompt
             .encode_segments()
             .ok_or("a DeepSeek prompt is segmented")?;
+        let options = EncodeOptions::no_specials()
+            .without_padding()
+            .without_truncation();
         let mut ids = Vec::new();
+        let mut tokens = Vec::new();
         for segment in segments {
             let tokenizer = if segment.allow_special {
                 &*self.full
             } else {
                 &self.plain
             };
-            let encoding = tokenizer
-                .encode_fast(segment.text, false)
+            tokens.clear();
+            tokenizer
+                .encode_into(segment.text, &options, &mut tokens)
                 .map_err(|error| error.to_string())?;
-            ids.extend_from_slice(encoding.get_ids());
+            ids.extend(tokens.iter().map(|token| Token::id(*token)));
         }
         Ok(ids)
     }
@@ -92,12 +113,13 @@ impl std::fmt::Debug for DeepSeekTokenizer {
     }
 }
 
-/// Render an SGLang chat request body for DeepSeek-V4 (`v41` false) or V4.1.
+/// Render an SGLang chat request body for DeepSeek-V4 (`v41` false) or V4.1,
+/// with its image sources in placeholder order.
 pub(crate) fn render(
     v41: bool,
     request: Value,
     defaults: &HashMap<String, Value>,
-) -> Result<RenderedPrompt, String> {
+) -> Result<(RenderedPrompt, Vec<String>), String> {
     let thinking = thinking(&request, defaults);
     let (effort, budget) = effort(v41, &request, defaults)?;
     let task = task(&request)?;
@@ -158,10 +180,14 @@ pub(crate) fn render(
             .with_special_tokens(special_tokens())
             .render_conversation(&converted.conversation)
     };
-    // The processor serves text only; SGLang rejects images on a text-only server.
-    if !rendered.image_sources.is_empty() {
-        return Err("image input is not supported for this model".into());
-    }
+    // `deepseek_recipe_renderer.py`: `source.url or source.data_url`.
+    let images = (rendered.image_sources.into_iter())
+        .map(|source| match source {
+            ImageSource::Url { url, .. } => Ok(url),
+            ImageSource::DataUrl { data_url, .. } => Ok(data_url),
+            ImageSource::Bytes { .. } => Err("image bytes are not a chat image source"),
+        })
+        .collect::<Result<_, _>>()?;
     let mut segments = segments(&rendered.prompt, &rendered.special_ranges);
     if let Some(budget) = budget.filter(|_| thinking) {
         replace_effort_budget(&mut segments, budget)?;
@@ -173,7 +199,7 @@ pub(crate) fn render(
         // `encode_text`: the checkpoint tokenizer with its special tokens.
         segments.push(RenderedSegment::new(prefix, true));
     }
-    Ok(RenderedPrompt::segmented(segments))
+    Ok((RenderedPrompt::segmented(segments), images))
 }
 
 /// `DeepSeekRecipe.parse_start`: where output parsing begins after the prompt
@@ -334,16 +360,12 @@ fn request_effort_value(effort: &Value) -> Value {
         Value::String(text) => text
             .parse::<f64>()
             .ok()
-            .filter(|_| !TIERS.contains(&text.as_str()))
+            .filter(|_| !EFFORT_TIERS.contains(&text.as_str()))
             .map_or_else(|| effort.clone(), |value| json!(value)),
         Value::Number(number) => number.as_f64().map_or_else(|| effort.clone(), |v| json!(v)),
         _ => effort.clone(),
     }
 }
-
-const TIERS: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
-];
 
 /// `SGLANG_DSV4_REASONING_EFFORT` / `SGLANG_DSV41_REASONING_EFFORT`.
 fn env_effort(v41: bool) -> Option<Value> {
