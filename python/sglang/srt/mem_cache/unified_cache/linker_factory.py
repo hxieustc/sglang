@@ -79,6 +79,10 @@ def create_unified_cache_linker(
         )
 
         linker_cls = UMBPDirectLinker
+    elif backend == "kvcr" and "atrium" in extra_config:  # atrium HBM pool + kvcr DRAM
+        from sglang.srt.mem_cache.unified_cache.composite_linker import (
+            AtriumKvcrLinker as linker_cls,
+        )
     elif backend == "kvcr":
         from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
             KVCRDirectLinker,
